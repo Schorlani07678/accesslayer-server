@@ -28,6 +28,7 @@ const BASE_ENV = {
    GOOGLE_CLIENT_SECRET: 'google-secret',
    BACKEND_URL: 'http://localhost:3000',
    FRONTEND_URL: 'http://localhost:5173',
+   PUBLIC_SITE_URL: 'https://accesslayer.example',
    CLOUDINARY_CLOUD_NAME: 'cloud',
    CLOUDINARY_API_KEY: 'api-key',
    CLOUDINARY_API_SECRET: 'api-secret',
@@ -45,6 +46,25 @@ describe('Config Validation and Source Precedence', () => {
          );
          expect(defaults.API_VERSION).toBe('1.0.0');
          expect(defaults.ENABLE_INDEXER_DEDUPE).toBe(true);
+         expect(defaults.AUTH_RATE_LIMIT_WINDOW_MS).toBe(15 * 60 * 1000);
+         expect(defaults.AUTH_RATE_LIMIT_MAX).toBe(20);
+         expect(defaults.AUTH_RATE_LIMIT_ACCOUNT_MAX).toBe(10);
+         expect(defaults.AUTH_RATE_LIMIT_VIOLATION_LOG_THRESHOLD).toBe(3);
+      });
+
+      it('accepts explicit auth rate limit overrides', () => {
+         const overrides = envSchema.parse({
+            ...BASE_ENV,
+            AUTH_RATE_LIMIT_WINDOW_MS: '60000',
+            AUTH_RATE_LIMIT_MAX: '5',
+            AUTH_RATE_LIMIT_ACCOUNT_MAX: '3',
+            AUTH_RATE_LIMIT_VIOLATION_LOG_THRESHOLD: '2',
+         });
+
+         expect(overrides.AUTH_RATE_LIMIT_WINDOW_MS).toBe(60000);
+         expect(overrides.AUTH_RATE_LIMIT_MAX).toBe(5);
+         expect(overrides.AUTH_RATE_LIMIT_ACCOUNT_MAX).toBe(3);
+         expect(overrides.AUTH_RATE_LIMIT_VIOLATION_LOG_THRESHOLD).toBe(2);
       });
 
       it('Valid explicit config is accepted', () => {
