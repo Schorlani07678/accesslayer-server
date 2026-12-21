@@ -1,6 +1,10 @@
 import { AsyncController } from '../../types/auth.types';
 import { MultiBuyRequestSchema } from './multi-buy.schemas';
-import { executeMultiBuy, MultiBuyError } from './multi-buy.service';
+import {
+   executeMultiBuy,
+   MultiBuyError,
+   MultiBuyErrorCode,
+} from './multi-buy.service';
 import {
    sendSuccess,
    sendValidationError,
@@ -9,6 +13,7 @@ import {
    zodIssuesToDetails,
    ErrorCode,
 } from '../../utils/api-response.utils';
+import type { ErrorCodeType } from '../../constants/error.constants';
 import { horizonGet } from '../../clients/horizon.client';
 import { assertTradingActive, TradingPausedError } from '../keys/key-trading.service';
 import {
@@ -23,6 +28,19 @@ import {
    logSlippageRejection,
    sendSlippageExceeded,
 } from './slippage.service';
+import {
+   getMaxAvailableDepth,
+   LiquidityDepthUnavailableError,
+} from './liquidity-depth.service';
+
+const multiBuyErrorCodes: Record<MultiBuyErrorCode, ErrorCodeType> = {
+   legs_empty: ErrorCode.LEGS_EMPTY,
+   too_many_legs: ErrorCode.TOO_MANY_LEGS,
+   duplicate_creator: ErrorCode.DUPLICATE_CREATOR,
+   deadline_passed: ErrorCode.DEADLINE_PASSED,
+   insufficient_funds: ErrorCode.INSUFFICIENT_FUNDS,
+   slippage_exceeded: ErrorCode.SLIPPAGE_EXCEEDED,
+};
 
 async function getCurrentLedger(): Promise<number> {
    const res = await horizonGet('/');
@@ -118,11 +136,19 @@ export const httpMultiBuy: AsyncController = async (req, res, next) => {
             ledger: { getCurrentLedger },
             balance: { getXlmBalance },
             supply: { getCreatorSupply },
+            depth: {
+               getMaxBuy: (creatorId, wallet) =>
+                  getMaxAvailableDepth(wallet, creatorId, 'buy'),
+            },
          }
       );
 
       sendSuccess(res, results);
    } catch (err) {
+      if (err instanceof LiquidityDepthUnavailableError) {
+         sendError(res, 503, ErrorCode.INTERNAL_ERROR, err.message);
+         return;
+      }
       if (err instanceof TradingPausedError) {
          sendError(res, 503, ErrorCode.INTERNAL_ERROR, err.message);
          return;
@@ -157,12 +183,7 @@ export const httpMultiBuy: AsyncController = async (req, res, next) => {
             slippage_exceeded: 409,
          };
          const status = statusMap[err.code] ?? 500;
-         sendError(
-            res,
-            status,
-            err.code as any,
-            err.message
-         );
+         sendError(res, status, multiBuyErrorCodes[err.code], err.message);
          return;
       }
       next(err);

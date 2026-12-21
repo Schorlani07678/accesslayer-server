@@ -1,60 +1,108 @@
 // src/jobs/governance-sync.job.ts
 import { envConfig } from '../config';
 import { logger } from '../utils/logger.utils';
-import { prisma } from '../utils/prisma.utils';
+import { closeDueProposals } from '../modules/governance/governance-proposals.service';
 
-export async function syncGovernanceProposals() {
-  const activeProposals = await prisma.governanceProposal.findMany({
-    where: { status: 'active' },
-    select: { id: true, keyId: true, proposalId: true, expiresAt: true },
-  });
+const MIN_INTERVAL_MS = 1_000;
+const DEFAULT_INTERVAL_MINUTES = 5;
 
-  let closed = 0;
-  for (const proposal of activeProposals) {
-    if (new Date() > proposal.expiresAt) {
-      await prisma.governanceProposal.update({
-        where: { id: proposal.id },
-        data: { status: 'closed', closedAt: new Date() },
-      });
-      closed++;
-    }
-  }
-
-  logger.info({ scanned: activeProposals.length, closed }, 'governanceSync completed');
-  return { scanned: activeProposals.length, closed };
-}
+type GovernanceSyncResult = Awaited<ReturnType<typeof closeDueProposals>>;
 
 let governanceTimer: ReturnType<typeof setInterval> | null = null;
+let governanceInFlight: Promise<GovernanceSyncResult> | null = null;
+let governanceStopping = false;
 
-export function startGovernanceSyncJob(): void {
-  if (!envConfig.GOVERNANCE_SYNC_ENABLED) {
-    logger.info('governanceSync job is disabled');
-    return;
-  }
-
-  const intervalMs = (envConfig.GOVERNANCE_SYNC_INTERVAL_MINUTES ?? 5) * 60 * 1000;
-
-  const run = async () => {
-    try {
-      await syncGovernanceProposals();
-    } catch (error) {
-      logger.error({ err: error }, 'governanceSync failed');
-    }
-  };
-
-  void run();
-  governanceTimer = setInterval(() => { void run(); }, intervalMs);
-
-  if (typeof (governanceTimer as any).unref === 'function') {
-    governanceTimer.unref();
-  }
-
-  logger.info({ intervalMinutes: envConfig.GOVERNANCE_SYNC_INTERVAL_MINUTES ?? 5 }, 'governanceSync job started');
+function resolveIntervalMs(rawMinutes: number | undefined): number {
+   const minutes = rawMinutes ?? DEFAULT_INTERVAL_MINUTES;
+   const rawMs = minutes * 60 * 1000;
+   if (!Number.isFinite(rawMs) || rawMs <= 0) {
+      logger.warn(
+         { rawMinutes, fallbackMinutes: DEFAULT_INTERVAL_MINUTES },
+         'Invalid governanceSync interval; falling back to minimum'
+      );
+      return MIN_INTERVAL_MS;
+   }
+   return Math.max(MIN_INTERVAL_MS, rawMs);
 }
 
-export function stopGovernanceSyncJob(): void {
-  if (!governanceTimer) return;
-  clearInterval(governanceTimer);
-  governanceTimer = null;
-  logger.info('governanceSync job stopped');
+/**
+ * Close every active proposal whose deadline has passed, computing the quorum
+ * outcome (passed / failed / quorum_not_met) for each (#878).
+ * Coalesces concurrent invocations so duplicate runs do not race settlement.
+ */
+export async function syncGovernanceProposals(): Promise<GovernanceSyncResult> {
+   if (governanceInFlight) {
+      logger.debug('governanceSync coalesced: cycle in flight');
+      return governanceInFlight;
+   }
+
+   governanceInFlight = (async () => {
+      const startedAt = Date.now();
+      const { scanned, closed, outcomes } = await closeDueProposals();
+
+      logger.info(
+         { scanned, closed, outcomes, durationMs: Date.now() - startedAt },
+         'governanceSync completed'
+      );
+      return { scanned, closed, outcomes };
+   })().finally(() => {
+      governanceInFlight = null;
+   });
+
+   return governanceInFlight;
+}
+
+export function startGovernanceSyncJob(): void {
+   if (!envConfig.GOVERNANCE_SYNC_ENABLED) {
+      logger.info('governanceSync job is disabled');
+      return;
+   }
+
+   if (governanceTimer) {
+      logger.warn('governanceSync job is already running');
+      return;
+   }
+
+   governanceStopping = false;
+   const intervalMinutes = envConfig.GOVERNANCE_SYNC_INTERVAL_MINUTES ?? DEFAULT_INTERVAL_MINUTES;
+   const intervalMs = resolveIntervalMs(envConfig.GOVERNANCE_SYNC_INTERVAL_MINUTES);
+
+   const run = async () => {
+      if (governanceStopping) {
+         return;
+      }
+      try {
+         await syncGovernanceProposals();
+      } catch (error) {
+         logger.error({ err: error }, 'governanceSync failed');
+      }
+   };
+
+   void run();
+   governanceTimer = setInterval(() => {
+      void run();
+   }, intervalMs);
+
+   if (typeof governanceTimer === 'object' && governanceTimer !== null && 'unref' in governanceTimer) {
+      const timerWithRef = governanceTimer as { unref?: () => void };
+      timerWithRef.unref?.();
+   }
+
+   logger.info(
+      { intervalMinutes },
+      'governanceSync job started'
+   );
+}
+
+export async function stopGovernanceSyncJob(drain = false): Promise<void> {
+   governanceStopping = true;
+   if (governanceTimer) {
+      clearInterval(governanceTimer);
+      governanceTimer = null;
+      logger.info('governanceSync job stopped');
+   }
+
+   if (drain && governanceInFlight) {
+      await governanceInFlight.catch(() => undefined);
+   }
 }

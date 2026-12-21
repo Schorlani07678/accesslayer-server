@@ -1,6 +1,23 @@
 // prisma/schema/revenue.prisma
 // Protocol revenue distribution pool and claim-based dividends (#883).
 
+/// Idempotent creator revenue ledger populated by indexers and confirmed claims.
+model CreatorRevenueEvent {
+  id        String   @id @default(cuid())
+  wallet    String
+  type      String
+  amount    Decimal  @db.Decimal(30, 0)
+  timestamp DateTime
+  txHash    String
+  eventIndex Int     @default(0)
+  sources   Json?
+  createdAt DateTime @default(now())
+
+  @@unique([txHash, eventIndex])
+  @@index([wallet, timestamp(sort: Desc), id(sort: Desc)])
+  @@map("creator_revenue_events")
+}
+
 /// One distribution cycle of the protocol revenue pool. Finalized (snapshot)
 /// when the cycle first ends and is read/claimed — kept as an audit trail of
 /// the fees aggregated into the pool for that window.
@@ -69,4 +86,63 @@ model ProtocolRevenueShare {
 
   @@unique([distributionId, wallet])
   @@index([wallet])
+}
+
+/// A creator-key revenue distribution indexed from RevenueDistributed.
+model RevenueDistribution {
+  id                String   @id @default(cuid())
+  keyId             String
+  chainDistributionId String?
+  amount            Decimal  @db.Decimal(20, 7)
+  holderCount       Int
+  ledger            Int
+  txHash            String
+  eventIndex        Int      @default(0)
+  distributedAt     DateTime
+  createdAt         DateTime @default(now())
+
+  shares            RevenueDistributionShare[]
+  claims            RevenueShareClaim[]
+
+  @@unique([ledger, txHash, eventIndex])
+  @@unique([keyId, chainDistributionId])
+  @@index([keyId, distributedAt(sort: Desc), id(sort: Desc)])
+  @@map("revenue_distributions")
+}
+
+/// A wallet's claimable allocation at the time a key distribution was made.
+model RevenueDistributionShare {
+  id                String   @id @default(cuid())
+  distributionId    String
+  wallet            String
+  amount            Decimal  @db.Decimal(20, 7)
+  createdAt         DateTime @default(now())
+
+  distribution      RevenueDistribution @relation(fields: [distributionId], references: [id], onDelete: Cascade)
+  claims            RevenueShareClaim[]
+
+  @@unique([distributionId, wallet])
+  @@index([wallet])
+  @@map("revenue_distribution_shares")
+}
+
+/// An indexed on-chain RevenueShareClaimed event.
+model RevenueShareClaim {
+  id                String   @id @default(cuid())
+  distributionId    String
+  shareId           String
+  wallet            String
+  amount            Decimal  @db.Decimal(20, 7)
+  ledger            Int
+  txHash            String
+  eventIndex        Int      @default(0)
+  claimedAt         DateTime
+  createdAt         DateTime @default(now())
+
+  distribution      RevenueDistribution @relation(fields: [distributionId], references: [id], onDelete: Cascade)
+  share             RevenueDistributionShare @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@unique([ledger, txHash, eventIndex])
+  @@index([distributionId, wallet])
+  @@map("revenue_share_claims")
 }

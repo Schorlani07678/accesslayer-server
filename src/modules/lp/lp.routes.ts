@@ -10,11 +10,17 @@ import {
    requireJwtAuth,
    AuthenticatedRequest,
 } from '../../middlewares/jwt-auth.middleware';
-import { LpPositionsByWalletQuerySchema } from './lp.schemas';
+import {
+   LpPositionsByWalletQuerySchema,
+   LpPositionsByWalletParamsSchema,
+   LpPositionDetailParamsSchema,
+} from './lp.schemas';
 import {
    getLpPositionsByWallet,
    getLpPositionById,
    getLpPoolSummary,
+   getLpPositionsWithLiveRewards,
+   getLpPositionDetailWithLiveRewards,
    LpPositionNotFoundError,
 } from './lp.service';
 
@@ -80,16 +86,111 @@ router.get(
 
 /**
  * GET /lp/pool/:keyId
- * Public (aggregate data, no auth required). Total pool size and a
- * simplified APR estimate.
+ * Public (aggregate data, no auth required). Total pool size and the APR over a
+ * recent window (default 7 days, `?windowSeconds=`). `estimatedApr` is `null`
+ * when there is not enough data; `aprWindow` states the window used.
  */
 router.get('/pool/:keyId', async (req, res, next) => {
    try {
-      const pool = await getLpPoolSummary(String(req.params.keyId));
+      // Optional ?windowSeconds= (1 hour to 30 days) selects the APR window.
+      let windowSeconds: number | undefined;
+      if (req.query.windowSeconds !== undefined) {
+         windowSeconds = Number(req.query.windowSeconds);
+         if (
+            !Number.isInteger(windowSeconds) ||
+            windowSeconds < 3600 ||
+            windowSeconds > 30 * 24 * 3600
+         ) {
+            sendValidationError(res, 'Invalid APR window', [
+               {
+                  field: 'windowSeconds',
+                  message: 'Must be an integer between 3600 and 2592000',
+               },
+            ]);
+            return;
+         }
+      }
+      const pool = await getLpPoolSummary(
+         String(req.params.keyId),
+         windowSeconds
+      );
       sendSuccess(res, pool);
    } catch (error) {
       next(error);
    }
 });
+
+/**
+ * GET /lp/:wallet/positions
+ * Requires JWT auth; authenticated wallet must match the path wallet param.
+ * Returns active LP positions with live rewards for the specified wallet.
+ */
+router.get(
+   '/:wallet/positions',
+   requireJwtAuth,
+   async (req: AuthenticatedRequest, res, next) => {
+      const parsed = LpPositionsByWalletParamsSchema.safeParse(req.params);
+      if (!parsed.success) {
+         sendValidationError(
+            res,
+            'Invalid path parameters',
+            zodIssuesToDetails(parsed.error.issues)
+         );
+         return;
+      }
+
+      if (req.user!.wallet !== parsed.data.wallet) {
+         sendForbidden(res, 'Wallet does not match the authenticated wallet');
+         return;
+      }
+
+      try {
+         const items = await getLpPositionsWithLiveRewards(parsed.data.wallet);
+         sendSuccess(res, { items });
+      } catch (error) {
+         next(error);
+      }
+   }
+);
+
+/**
+ * GET /lp/:wallet/positions/:positionId
+ * Requires JWT auth; authenticated wallet must match the path wallet param.
+ * Returns position detail with live rewards if active. 404 if not found or not owned.
+ */
+router.get(
+   '/:wallet/positions/:positionId',
+   requireJwtAuth,
+   async (req: AuthenticatedRequest, res, next) => {
+      const parsed = LpPositionDetailParamsSchema.safeParse(req.params);
+      if (!parsed.success) {
+         sendValidationError(
+            res,
+            'Invalid path parameters',
+            zodIssuesToDetails(parsed.error.issues)
+         );
+         return;
+      }
+
+      if (req.user!.wallet !== parsed.data.wallet) {
+         sendForbidden(res, 'Wallet does not match the authenticated wallet');
+         return;
+      }
+
+      try {
+         const position = await getLpPositionDetailWithLiveRewards(
+            parsed.data.positionId,
+            parsed.data.wallet
+         );
+         sendSuccess(res, position);
+      } catch (error) {
+         if (error instanceof LpPositionNotFoundError) {
+            sendNotFound(res, 'LP position');
+            return;
+         }
+         next(error);
+      }
+   }
+);
 
 export default router;
